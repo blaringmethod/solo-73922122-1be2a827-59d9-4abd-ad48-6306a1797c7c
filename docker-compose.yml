@@ -1,0 +1,11 @@
+services:
+  proof:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: proof-paginator:latest
+    ports:
+      - "5173:5173"
+    environment:
+      PORT: "5173"
+    restart: unless-stopped
