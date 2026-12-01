@@ -338,6 +338,36 @@ textarea:focus {
   font-weight: 600;
 }
 
+.legacy-detail {
+  margin-top: 12px;
+  padding: 10px 14px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #3c5a49;
+  background: #eef4ef;
+  border: 1px solid #c9dccf;
+  border-radius: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  align-items: baseline;
+}
+
+.legacy-detail__main b {
+  color: var(--ok);
+  letter-spacing: 0.04em;
+}
+
+.legacy-detail__repeat {
+  color: #8a5a17;
+}
+
+.badge--legacy-repeat {
+  color: #8a5a17;
+  background: #faf0dc;
+  border-color: #d9b97a;
+}
+
 .warnings {
   margin: 12px 0 0;
   padding: 10px 16px 10px 32px;

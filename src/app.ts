@@ -100,7 +100,11 @@ function noteLineCount(footnote: Footnote): number {
 
 /* ------------------------------------------------------------------ 渲染 */
 
-function renderPage(page: LayoutResult['pages'][number], input: LayoutInput): string {
+function renderPage(
+  page: LayoutResult['pages'][number],
+  input: LayoutInput,
+  repeatedLegacyStarts: ReadonlySet<string> = new Set(),
+): string {
   const byId = new Map(input.footnotes.map((f) => [f.id.trim(), f]));
   const blocks = page.body
     .map((block) => {
@@ -155,11 +159,19 @@ function renderPage(page: LayoutResult['pages'][number], input: LayoutInput): st
             .join('')}</ol>
         </div>`;
 
+  const legacyRepeated = page.keepsLegacyStart && repeatedLegacyStarts.has(page.startsWithParagraph);
+
   return `<section class="page${page.overflows ? ' page--overflow' : ''}" data-page="${page.number}">
     <header class="page-head">
       <span class="page-number">第 ${page.number} 页</span>
       <span class="page-start">页首 §${escapeHtml(page.startsWithParagraph)}</span>
-      ${page.keepsLegacyStart ? '<span class="badge badge--legacy">旧稿页首</span>' : ''}
+      ${
+        page.keepsLegacyStart
+          ? `<span class="badge badge--legacy${legacyRepeated ? ' badge--legacy-repeat' : ''}"${
+              legacyRepeated ? ' title="同一旧段号在多个页首出现；保留数按不同段号只计一次"' : ''
+            }>旧稿页首${legacyRepeated ? '·同号重起' : ''}</span>`
+          : ''
+      }
       ${page.sharedFootnoteIds.length > 0 ? '<span class="badge badge--shared">含共用脚注</span>' : ''}
     </header>
     ${blocks}
@@ -191,6 +203,23 @@ function renderResult(result: LayoutResult, input: LayoutInput): string {
       </div>`
     : '';
 
+  const legacyDetail = result.legacyApplied
+    ? `<div class="legacy-detail">
+        <span class="legacy-detail__main">保住的旧页首段号（按不同段号计数）：<b>${
+          result.legacyRetainedNumbers.length > 0
+            ? result.legacyRetainedNumbers.map((n) => `§${escapeHtml(n)}`).join('、')
+            : '无'
+        }</b>（${result.legacyRetained}/${result.legacyTotal}）</span>
+        ${
+          result.repeatedLegacyStarts.length > 0
+            ? `<span class="legacy-detail__repeat">同号重起：段号「${result.repeatedLegacyStarts
+                .map(escapeHtml)
+                .join('、')}」在多个页首出现；不同段号只计一次，分页已优先保住其余旧页首。</span>`
+            : ''
+        }
+      </div>`
+    : '';
+
   const warnings =
     result.warnings.length > 0
       ? `<ul class="warnings">${result.warnings.map((w) => `<li>⚠ ${escapeHtml(w)}</li>`).join('')}</ul>`
@@ -202,22 +231,25 @@ function renderResult(result: LayoutResult, input: LayoutInput): string {
     const delta = result.totalPages - baseline.totalPages;
     const deltaText = delta === 0 ? '总页数不变' : delta > 0 ? `多 ${delta} 页` : `少 ${-delta} 页`;
     compare = `<div class="compare">
-      <span>对照稿 ${baseline.totalPages} 页 / 旧页首 ${baseline.legacyRetained}/${baseline.legacyTotal}</span>
-      <span>现在 ${result.totalPages} 页 / 旧页首 ${result.legacyRetained}/${result.legacyTotal}</span>
+      <span>对照稿 ${baseline.totalPages} 页 · 旧页首 ${baseline.legacyRetained}/${baseline.legacyTotal}（不同段号，保存时结果）</span>
+      <span>现在 ${result.totalPages} 页 · 旧页首 ${result.legacyRetained}/${result.legacyTotal}（不同段号）</span>
       <span class="${delta > 0 ? 'change--bad' : 'change--ok'}">${deltaText}</span>
     </div>`;
   }
 
+  const repeatedSet = new Set(result.repeatedLegacyStarts);
   const pagesHtml =
     input.paragraphs.length === 0
       ? '<div class="empty">还没有正文。按「## 段号 | 引用脚注」格式录入。</div>'
-      : `<div class="pages">${result.pages.map((p) => renderPage(p, input)).join('')}</div>`;
+      : `<div class="pages">${result.pages
+          .map((p) => renderPage(p, input, repeatedSet))
+          .join('')}</div>`;
 
   return `<div class="results">
     <div class="summary">
       ${stat('总页数', String(result.totalPages), 'stat--primary')}
       ${stat('正文段数', String(input.paragraphs.length))}
-      ${stat('旧稿页首保留', legacyLine, result.legacyApplied ? 'stat--ok' : 'stat--muted')}
+      ${stat('旧页首保留·不同段号', legacyLine, result.legacyApplied ? 'stat--ok' : 'stat--muted')}
       ${stat('含共用脚注页', String(sharedPages.length))}
       ${stat(
         '装不下一页',
@@ -229,6 +261,7 @@ function renderResult(result: LayoutResult, input: LayoutInput): string {
     </div>
     ${banner}
     ${compare}
+    ${legacyDetail}
     ${warnings}
     ${pagesHtml}
   </div>`;
@@ -266,7 +299,7 @@ function render(): void {
     <header class="topbar">
       <div>
         <h1>校样分页台</h1>
-        <p class="subtitle">改一条脚注，重排页底与分页：先求总页数最少，再尽量保住旧稿页首段号。</p>
+        <p class="subtitle">改一条脚注，重排页底与分页：先求总页数最少，再尽量保住旧稿页首的不同段号；同号段落多次起头只计一个保留数。</p>
       </div>
       <div class="top-actions">
         <button id="layout" class="button button--primary">重新试排</button>
@@ -284,7 +317,7 @@ function render(): void {
         <span>旧稿页首段号</span>
         <input id="oldStarts" type="text" value="${escapeHtml(state.oldStartsText)}" />
       </label>
-      <div class="settings-note">正文与脚注的行数合计不得超过上限；旧页首按段号匹配。</div>
+      <div class="settings-note">正文与脚注的行数合计不得超过上限；旧页首按段号匹配，同号段落的保留数按<b>不同段号</b>计数。</div>
     </section>
 
     <section class="workspace">

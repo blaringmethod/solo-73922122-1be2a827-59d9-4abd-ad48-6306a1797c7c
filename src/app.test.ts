@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest';
+import { DUP_FOOTNOTES, DUP_OLD_STARTS, DUP_PAGE_LINES, DUP_PARAGRAPHS } from './dup-sample';
 
 async function mount(): Promise<void> {
   localStorage.clear();
@@ -115,5 +116,62 @@ describe('校样页面', () => {
     document.querySelector<HTMLButtonElement>('#reset')!.click();
     expect(pages()).toHaveLength(6);
     expect(document.querySelector('.warnings')).toBeNull();
+  });
+
+  it('重号稿实际试排：存为对照后改注，对照定格保存时计数，试排按不同段号更新', async () => {
+    await mount();
+    const paragraphs = document.querySelector<HTMLTextAreaElement>('#paragraphs')!;
+    const notes = document.querySelector<HTMLTextAreaElement>('#footnotes')!;
+    const starts = document.querySelector<HTMLInputElement>('#oldStarts')!;
+    const lines = document.querySelector<HTMLInputElement>('#linesPerPage')!;
+    paragraphs.value = DUP_PARAGRAPHS;
+    notes.value = DUP_FOOTNOTES;
+    starts.value = DUP_OLD_STARTS;
+    lines.value = String(DUP_PAGE_LINES);
+    document.querySelector<HTMLButtonElement>('#layout')!.click();
+
+    // 修复后的试排：同样 4 页，页首序列 5,3,5,7 —— §7 保住，不再两页同起 §3
+    expect(pages()).toHaveLength(4);
+    expect(document.querySelector('.stat--primary .stat-value')?.textContent).toBe('4');
+    expect(document.querySelector('.stat--ok .stat-value')?.textContent).toBe('2 / 2');
+    const startTexts = () =>
+      [...document.querySelectorAll('.page-start')].map((e) =>
+        (e.textContent ?? '').replace(/\s+/g, ''),
+      );
+    expect(startTexts()).toEqual(['页首§5', '页首§3', '页首§5', '页首§7']);
+    expect(document.querySelector('.legacy-detail')?.textContent).toContain('§3、§7');
+    expect(document.querySelectorAll('.badge--legacy')).toHaveLength(2);
+    expect(document.querySelectorAll('.badge--legacy-repeat')).toHaveLength(0);
+    // 重号提示出现在警告区
+    expect(document.querySelector('.warnings')?.textContent).toContain('段号「3」在正文中出现 2 次');
+
+    // 存为对照稿：定格保存当下的 4 页 / 2/2
+    document.querySelector<HTMLButtonElement>('#baseline')!.click();
+    let compare = document.querySelector('.compare')?.textContent ?? '';
+    expect(compare).toContain('对照稿 4 页');
+    expect(compare).toContain('旧页首 2/2');
+
+    // 改注：d3 由 1 行增为 4 行，重新试排 → 5 页。
+    // 存对照后的 render 会重建编辑区，需重新查询新的 #footnotes 元素。
+    const notesAfterBaseline = document.querySelector<HTMLTextAreaElement>('#footnotes')!;
+    notesAfterBaseline.value = DUP_FOOTNOTES.replace(
+      /d3 \| .*/u,
+      'd3 | 尾注一。/ 尾注二。/ 尾注三。/ 尾注四。',
+    );
+    document.querySelector<HTMLButtonElement>('#layout')!.click();
+
+    expect(pages()).toHaveLength(5);
+    expect(document.querySelector('.stat--primary .stat-value')?.textContent).toBe('5');
+    expect(document.querySelector('.stat--ok .stat-value')?.textContent).toBe('2 / 2');
+    expect(startTexts()[4]).toBe('页首§3');
+    compare = document.querySelector('.compare')?.textContent ?? '';
+    // 对照稿仍保留保存时的结果（4 页 / 2/2），当前结果按新行数重选
+    expect(compare).toContain('对照稿 4 页 · 旧页首 2/2');
+    expect(compare).toContain('现在 5 页 · 旧页首 2/2');
+    expect(compare).toContain('多 1 页');
+    // 第二个 §3 成为第 5 页页首：同号重起被标出，但保留数仍按不同段号为 2
+    expect(document.querySelector('.legacy-detail__repeat')?.textContent).toContain('段号「3」');
+    expect(document.querySelectorAll('.badge--legacy-repeat')).toHaveLength(2);
+    expect(document.querySelectorAll('.badge--legacy')).toHaveLength(3);
   });
 });

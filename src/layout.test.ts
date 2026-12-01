@@ -3,6 +3,12 @@ import { paginate, parseParagraphNumbers } from './layout';
 import type { Footnote, LayoutInput, Paragraph } from './layout';
 import { parseFootnotes, parseParagraphs } from './parse';
 import { SAMPLE_FOOTNOTES, SAMPLE_OLD_STARTS, SAMPLE_PAGE_LINES, SAMPLE_PARAGRAPHS } from './sample';
+import {
+  DUP_FOOTNOTES,
+  DUP_OLD_STARTS,
+  DUP_PAGE_LINES,
+  DUP_PARAGRAPHS,
+} from './dup-sample';
 
 function para(number: string, lineCount: number, refs: string[] = []): Paragraph {
   return {
@@ -27,7 +33,10 @@ const sampleInput = (): LayoutInput => ({
   oldPageStarts: parseParagraphNumbers(SAMPLE_OLD_STARTS),
 });
 
-/** 穷举所有合法切分，验证 dp 的最少页数与旧页首保留数确为最优 */
+/**
+ * 穷举所有合法切分，验证 dp 的最少页数与旧页首保留数确为最优。
+ * 保留数按【不同段号】统计：同一旧段号在多页页首出现只计一次。
+ */
 function bruteForce(
   input: LayoutInput,
   unplaceable: boolean[],
@@ -36,13 +45,12 @@ function bruteForce(
   const notes = new Map(input.footnotes.map((f) => [f.id.trim(), f]));
   const lineCount = (lines: string[]) => lines.filter((l) => l.trim()).length;
   const anyUnplaceable = unplaceable.some(Boolean);
-  const legacy = new Set(
-    anyUnplaceable ? [] : input.oldPageStarts.map((s) => s.trim()),
-  );
+  const legacy = new Set(anyUnplaceable ? [] : input.oldPageStarts.map((s) => s.trim()));
   let best: { pages: number; retained: number } | null = null;
 
-  const visit = (start: number, pages: number, retained: number) => {
+  const visit = (start: number, pages: number, matched: Set<string>) => {
     if (start === n) {
+      const retained = matched.size;
       if (
         !best ||
         pages < best.pages ||
@@ -54,12 +62,14 @@ function bruteForce(
     }
     if (unplaceable[start]) {
       // 该段单独成页，且不再追求旧页首
-      visit(start + 1, pages + 1, retained);
+      visit(start + 1, pages + 1, matched);
       return;
     }
     let body = 0;
     const seen = new Set<string>();
     let foot = 0;
+    const startNumber = input.paragraphs[start].number.trim();
+    const startMatchesLegacy = legacy.has(startNumber);
     for (let end = start; end < n; end++) {
       if (unplaceable[end]) break;
       const p = input.paragraphs[end];
@@ -71,13 +81,33 @@ function bruteForce(
         foot += lineCount(notes.get(trimmed)!.lines);
       }
       if (body + foot > input.linesPerPage) break;
-      const pageStart = input.paragraphs[start];
-      const keeps = legacy.has(pageStart.number) ? 1 : 0;
-      visit(end + 1, pages + 1, retained + keeps);
+      const nextMatched = startMatchesLegacy ? new Set(matched).add(startNumber) : matched;
+      visit(end + 1, pages + 1, nextMatched);
     }
   };
-  visit(0, 0, 0);
+  visit(0, 0, new Set());
   return best!;
+}
+
+/** 确定性随机数，供重号对拍使用 */
+function seededRandom(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function dupSampleInput(footnotesText: string = DUP_FOOTNOTES): LayoutInput {
+  return {
+    paragraphs: parseParagraphs(DUP_PARAGRAPHS),
+    footnotes: parseFootnotes(footnotesText),
+    linesPerPage: DUP_PAGE_LINES,
+    oldPageStarts: parseParagraphNumbers(DUP_OLD_STARTS),
+  };
 }
 
 function unplaceableFlags(input: LayoutInput): boolean[] {
@@ -295,6 +325,179 @@ describe('分页核心', () => {
     expect(text).toContain('重复');
     expect(result.totalPages).toBe(1);
     expect(result.pages[0].footnoteIds).toEqual(['n1']);
+  });
+});
+
+describe('重号段落：保留数按不同段号优化', () => {
+  it('两页会从同一旧段号起头时，改选能保住另一个旧页首的同页数排法', () => {
+    // 回归用例：段号 3 出现两次（位置 3、6），旧页首 3、7。
+    // 旧的按页命中 DP 会选 5+9 | 3+5+7 | 3（两页起于 §3，§7 被吞），
+    // 按不同段号优化后应为 5+9 | 3+5 | 7+3：同样 3 页，保住 {3,7}。
+    const input: LayoutInput = {
+      paragraphs: [
+        para('5', 1),
+        para('9', 3),
+        para('3', 3),
+        para('5', 1),
+        para('7', 2),
+        para('3', 1),
+      ],
+      footnotes: [],
+      linesPerPage: 6,
+      oldPageStarts: ['3', '7'],
+    };
+    const result = paginate(input);
+    expect(result.totalPages).toBe(3);
+    expect(result.legacyTotal).toBe(2);
+    expect(result.legacyRetained).toBe(2);
+    expect(result.pages.map((p) => p.startsWithParagraph)).toEqual(['5', '3', '7']);
+    expect(result.pages.map((p) => p.body.map((b) => b.number).join('+'))).toEqual([
+      '5+9',
+      '3+5',
+      '7+3',
+    ]);
+    expect(result.legacyRetainedNumbers).toEqual(['3', '7']);
+    expect(result.repeatedLegacyStarts).toEqual([]);
+    // 第二个 §3 没有被顶成页首，而是与 §7 同页
+    expect(result.pages[2].body.map((b) => b.number)).toEqual(['7', '3']);
+    // 每页都不超上限、段落顺序不丢
+    for (const page of result.pages) expect(page.totalLines).toBeLessThanOrEqual(6);
+  });
+
+  it('重号讲义样例：初始 4 页保住 2 个不同旧页首，而不是两页同起 §3 只计 1', () => {
+    const result = paginate(dupSampleInput());
+    expect(result.totalPages).toBe(4);
+    expect(result.legacyApplied).toBe(true);
+    expect(result.legacyRetained).toBe(2);
+    expect(result.legacyTotal).toBe(2);
+    expect(result.pages.map((p) => p.startsWithParagraph)).toEqual(['5', '3', '5', '7']);
+    expect(result.pages.map((p) => p.body.map((b) => b.number).join('+'))).toEqual([
+      '5+9',
+      '3',
+      '5',
+      '7+3',
+    ]);
+    expect(result.legacyRetainedNumbers).toEqual(['3', '7']);
+    expect(result.repeatedLegacyStarts).toEqual([]);
+    // 第 4 页正文 5 行 + d2(2) + d3(1) = 8 行
+    expect(result.pages[3].bodyLines).toBe(5);
+    expect(result.pages[3].footnoteIds).toEqual(['d2', 'd3']);
+    expect(result.pages[3].footnoteLines).toBe(3);
+    expect(result.pages[3].totalLines).toBe(8);
+    // 重号提示存在，但样例本身解析无其他警告
+    expect(result.warnings.join('\n')).toContain('段号「3」在正文中出现 2 次');
+  });
+
+  it('改注增加尾注行数后按新行数重新选分页，保留数与同号重起提示更新', () => {
+    const edited = DUP_FOOTNOTES.replace(
+      /d3 \| .*/u,
+      'd3 | 尾注一。/ 尾注二。/ 尾注三。/ 尾注四。',
+    );
+    const result = paginate(dupSampleInput(edited));
+    expect(result.totalPages).toBe(5);
+    expect(result.legacyRetained).toBe(2);
+    expect(result.pages.map((p) => p.startsWithParagraph)).toEqual(['5', '3', '5', '7', '3']);
+    // 第二个 §3 这次被顶成第 5 页页首：同号重起，但不同段号仍只计一次
+    expect(result.repeatedLegacyStarts).toEqual(['3']);
+    expect(result.legacyRetainedNumbers).toEqual(['3', '7']);
+    // 第 5 页：第二个 §3 正文 3 行 + d3 4 行 = 7
+    expect(result.pages[4].body.map((b) => b.number)).toEqual(['3']);
+    expect(result.pages[4].totalLines).toBe(7);
+    // 第 3 页第二个 §5 带 d1(2)+d3(4)：正文 3 + 注 6 = 9，仍可排入
+    expect(result.pages[2].totalLines).toBe(9);
+  });
+
+  it('改注使重号段连同脚注超限：标红该段并整体撤下旧校样', () => {
+    const overflowNotes = DUP_FOOTNOTES.replace(
+      /d3 \| .*/u,
+      `d3 | ${Array.from({ length: 6 }, (_, i) => `六行注${i + 1}`).join(' / ')}`,
+    );
+    const result = paginate(dupSampleInput(overflowNotes));
+    expect(result.legacyApplied).toBe(false);
+    expect(result.legacyRetained).toBe(0);
+    expect(result.legacyWithdrawnReason).toContain('第 5 段');
+    expect(result.overflowParagraphNumbers).toEqual(['5']);
+    const overflowPage = result.pages.find((p) => p.overflows);
+    expect(overflowPage).toBeDefined();
+    expect(overflowPage?.body[0].paragraphId).toBe('p-4'); // 第二个 §5（引用 d1+d3）
+    expect(overflowPage?.body[0].overflow).toBe(true);
+    expect(overflowPage?.totalLines).toBe(11); // 正文 3 + d1 2 + d3 6
+    expect(overflowPage?.keepsLegacyStart).toBe(false);
+    // 其余段落仍整段顺排，顺序完整
+    expect(result.pages.flatMap((p) => p.body.map((b) => b.paragraphId))).toEqual([
+      'p-1',
+      'p-2',
+      'p-3',
+      'p-4',
+      'p-5',
+      'p-6',
+    ]);
+  });
+
+  it('随机重号/脚注输入与穷举不同段号最优一致（300 组）', () => {
+    const rand = seededRandom(20261201);
+    for (let t = 0; t < 300; t++) {
+      const n = 1 + Math.floor(rand() * 11);
+      const pool = ['1', '2', '3', '5', '5', '7', '9'];
+      const labels = Array.from({ length: n }, () => pool[Math.floor(rand() * pool.length)]);
+      const noteIds = ['a', 'b', 'c'];
+      const footnotes: Footnote[] = noteIds.map((id) => ({
+        id,
+        lines: Array.from({ length: 1 + Math.floor(rand() * 3) }, (_, i) => `${id}-${i}`),
+      }));
+      const paragraphs: Paragraph[] = labels.map((number, i) => ({
+        id: `p-${t}-${i}`,
+        number,
+        lines: Array.from({ length: 1 + Math.floor(rand() * 4) }, (_, k) => `行${k}`),
+        footnoteRefs: rand() < 0.4 ? noteIds.filter(() => rand() < 0.5) : [],
+      }));
+      const input: LayoutInput = {
+        paragraphs,
+        footnotes,
+        linesPerPage: 2 + Math.floor(rand() * 7),
+        oldPageStarts: ['1', '2', '3', '5', '7', '9'].filter(() => rand() < 0.5),
+      };
+      const result = paginate(input);
+      const expected = bruteForce(input, unplaceableFlags(input));
+      expect({ pages: result.totalPages, retained: result.legacyRetained }, `trial ${t}`).toEqual(
+        expected,
+      );
+      // 顺序与容量不变量
+      expect(result.pages.flatMap((p) => p.body.map((b) => b.paragraphId))).toEqual(
+        paragraphs.map((p) => p.id),
+      );
+      for (const page of result.pages) {
+        if (!page.overflows) expect(page.totalLines).toBeLessThanOrEqual(input.linesPerPage);
+      }
+    }
+  });
+
+  it('数百段只有少量重号时仍快速完成，且计数与页首集合一致', () => {
+    const n = 600;
+    const paragraphs: Paragraph[] = Array.from({ length: n }, (_, i) => para(String(i + 1), 3));
+    // 制造两个重号旧段号：§50 在第 50、100 段各出现一次；§200 在第 200、260 段
+    paragraphs[99] = { ...paragraphs[99], number: '50' };
+    paragraphs[259] = { ...paragraphs[259], number: '200' };
+    const input: LayoutInput = {
+      paragraphs,
+      footnotes: [],
+      linesPerPage: 33,
+      oldPageStarts: ['1', '50', '200', '400', '600'],
+    };
+    const started = performance.now();
+    const result = paginate(input);
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeLessThan(3000);
+    expect(result.totalPages).toBe(55); // 每页最多 11 个 3 行段：ceil(600/11)
+    for (const page of result.pages) expect(page.totalLines).toBeLessThanOrEqual(33);
+    expect(result.pages.flatMap((p) => p.body)).toHaveLength(600);
+    const oldSet = new Set(input.oldPageStarts);
+    const distinctStarts = new Set(
+      result.pages.map((p) => p.startsWithParagraph).filter((s) => oldSet.has(s)),
+    );
+    expect(result.legacyRetained).toBe(distinctStarts.size);
+    expect(result.warnings.join('\n')).toContain('段号「50」在正文中出现 2 次');
+    expect(result.warnings.join('\n')).toContain('段号「200」在正文中出现 2 次');
   });
 });
 
